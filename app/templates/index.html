@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>巡检日志 · 旧月分区维护</title>
+  <title>巡检日志 · 旧月分区维护（双 Worker）</title>
   <style>
     :root { color-scheme: light; --line:#d7dce3; --ink:#1d2733; --muted:#64748b;
             --ok:#0f766e; --warn:#b45309; --bad:#b91c1c; --bg:#f5f7fa; }
@@ -17,7 +17,7 @@
     .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
     @media (max-width:820px){ .grid { grid-template-columns:1fr; } }
     section.card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-top:16px; }
-    section.card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; }
+    section.card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .tag { font-size:11px; padding:2px 8px; border-radius:999px; background:#e2e8f0; color:#334155; font-weight:600; }
     .tag.ok { background:#d1fae5; color:var(--ok); }
     .tag.warn { background:#fef3c7; color:var(--warn); }
@@ -53,12 +53,13 @@
     .row3 { display:grid; grid-template-columns:1fr 1fr 2fr; gap:10px; }
     @media (max-width:720px){ .row3 { grid-template-columns:1fr; } }
     a { color:#1d4ed8; }
+    .worker-line { margin-top:14px; font-size:12px; color:var(--muted); display:flex; flex-wrap:wrap; gap:6px 14px; }
   </style>
 </head>
 <body>
 <header>
-  <h1>巡检日志 · 旧月分区维护</h1>
-  <p>旧月已封账；从在线表摘出分区，数据留在原库供查阅。当前月继续可查可写。</p>
+  <h1>巡检日志 · 旧月分区维护（双 Gunicorn Worker）</h1>
+  <p>旧月已封账；两个 Worker 任一进程都能查看真实会话、开启/结束长读、发起/断开摘除；跨进程互斥由数据库保证。</p>
   {% if payload.reader.active or payload.detach.thread_alive %}<meta http-equiv="refresh" content="4">{% endif %}
 </header>
 <main>
@@ -94,27 +95,34 @@
           <button class="primary" type="submit">写一条当前月巡检记录</button>
         </form>
       </div>
-      <div class="hint">写入使用 <span class="mono">current_date</span>，即当前月分区；旧月写入被触发器拒绝。</div>
+      <div class="hint">写入使用 <span class="mono">current_date</span>，即当前月分区；旧月写入被触发器拒绝。任一 Worker 都可登记。</div>
       {% endif %}
     </section>
     {% endfor %}
   </div>
 
   <section class="card">
-    <h2>长读事务
+    <h2>长读事务（全库唯一在途）
       {% if payload.reader.active %}<span class="tag ok">进行中</span>{% else %}<span class="tag">空闲</span>{% endif %}
     </h2>
     <dl class="kv">
       <dt>状态</dt>
       <dd>
         {% if payload.reader.active %}
-          <span class="reader-live">长读事务持有中</span>，后端 PID <span class="mono">{{ payload.reader.pid }}</span>，
-          已持续 {{ payload.reader.held_seconds }} 秒
+          <span class="reader-live">长读事务持有中</span>，数据库后端 PID <span class="mono">{{ payload.reader.pid }}</span>
+          （共 {{ payload.reader.pids|length }} 笔 reader 会话），已持续 {{ payload.reader.held_seconds }} 秒
         {% else %}没有进行中的长读事务{% endif %}
+      </dd>
+      <dt>持有进程</dt>
+      <dd>
+        {% if payload.reader.owner_worker %}
+          Gunicorn worker PID <span class="mono">{{ payload.reader.owner_worker }}</span>
+          （{{ payload.reader.owner_host }}）持有连接句柄；<strong>任何 worker 都可结束它</strong>（pg_terminate_backend）
+        {% else %}—{% endif %}
       </dd>
       <dt>作用</dt>
       <dd>事务开启后执行一次 <span class="mono">SELECT count(*) FROM patrol_log</span> 并保持不提交，
-          持有在线表与各分区的 AccessShareLock，用于验证摘除等待行为。</dd>
+          持有在线表与各分区的 AccessShareLock，用于验证摘除等待行为。跨进程并发开启时数据库互斥锁保证只有一笔。</dd>
     </dl>
     <div class="actions">
       <form class="inline" method="post" action="{{ url_for('reader_start') }}">
@@ -124,28 +132,32 @@
         <button type="submit" {{ 'disabled' if not payload.reader.active }}>结束长读事务</button>
       </form>
     </div>
-    <div class="hint">长读进行中时，当前月的查询与写入仍然可用；旧月可从独立分区直接按月份查阅。</div>
+    <div class="hint">长读进行中时，当前月的查询与写入仍然可用；旧月可从独立分区直接按月份查阅。若持有它的 worker 意外退出，PostgreSQL 会自动回滚该事务并释放锁，页面按实际会话恢复。</div>
   </section>
 
   <section class="card">
-    <h2>旧月分区摘除
-      {% if payload.completed %}<span class="tag ok">已完成</span>
-      {% elif payload.detach.thread_alive %}<span class="tag warn">摘除会话进行中</span>
-      {% elif months.old.pending_detach %}<span class="tag bad">已中断 · 待完成</span>
-      {% elif not months.old.attached %}<span class="tag ok">已独立</span>
+    <h2>旧月分区摘除（全库唯一在途）
+      {% if payload.detach_state == 'completed' %}<span class="tag ok">已完成</span>
+      {% elif payload.detach_state == 'waiting' %}<span class="tag warn">摘除等待中</span>
+      {% elif payload.detach_state == 'retryable' %}<span class="tag bad">可重试 · 待摘除</span>
+      {% elif payload.detach_state == 'error' %}<span class="tag bad">中断/失败 · 可重试</span>
       {% else %}<span class="tag">未开始</span>{% endif %}
     </h2>
     <dl class="kv">
+      <dt>数据库实际状态</dt>
+      <dd class="mono">{{ payload.detach_state }} · old={{ months.old.state }} · pending_detach={{ months.old.pending_detach }}</dd>
       <dt>完成判定</dt>
-      <dd>以 <span class="mono">pg_inherits</span> 为准：分区存在、已不挂接在线表、且行数与期望一致时，页面才报完成。
+      <dd>以 <span class="mono">pg_inherits</span> 为准：分区存在、已不挂接在线表、且行数与期望一致时，页面才报“已完成”。
           当前：{{ '已完成' if payload.completed else '未完成' }}。</dd>
       <dt>最近一次会话</dt>
       <dd>
         {% if payload.detach.mode %}
           {{ payload.detach.mode }}（{{ 'CONCURRENTLY' if payload.detach.mode == 'concurrently' else 'FINALIZE' }}），
-          {% if payload.detach.thread_alive %}运行中
-          {% else %}{{ '成功' if payload.detach.result == 'ok' else ('失败：' + (payload.detach.error or '未知')) }}
-          {% endif %}
+          {% if payload.detach.running %}
+            <span class="detach-running">运行中</span>，后端 PID <span class="mono">{{ payload.detach.backend_pid }}</span>，
+            发起 worker PID <span class="mono">{{ payload.detach.owner_worker }}</span>
+          {% elif payload.detach.result == 'ok' %}成功
+          {% else %}未成功：{{ payload.detach.error or payload.detach.message or '未知' }}{% endif %}
         {% else %}尚未发起{% endif %}
       </dd>
     </dl>
@@ -167,20 +179,33 @@
       </form>
     </div>
     <div class="hint">
-      重试规则：中断后分区处于待摘除状态，重试以 <span class="mono">FINALIZE</span> 完成；
-      FINALIZE 需要旧月分区的 AccessExclusiveLock，因此页面要求先结束长读事务，
-      避免旧月直查被阻塞。未中断的普通重试仍走 CONCURRENTLY，长读可继续。
+      重试规则（对任意 worker 生效）：中断后分区处于待摘除状态，重试以 <span class="mono">FINALIZE</span> 完成；
+      若此时长读尚未结束，无论重试请求落到哪个 worker，都会提示<strong>先结束长读事务</strong>，避免 FINALIZE 等待
+      AccessExclusiveLock 而阻塞旧月直查。未中断的普通重试仍走 CONCURRENTLY，长读可继续。
+      两个进程同时发起时，数据库咨询锁与租约行保证长读、摘除各只有一笔在途。
     </div>
   </section>
 
   <section class="card">
-    <h2>摘除会话 <span class="tag">{{ payload.detach_sessions|length }}</span></h2>
-    {% if payload.detach_sessions %}
+    <h2>实际数据库会话 <span class="tag">reader {{ payload.reader_sessions|length }}</span>
+      <span class="tag">detach {{ payload.detach_sessions|length }}</span></h2>
+    {% if payload.reader_sessions or payload.detach_sessions %}
     <table>
-      <thead><tr><th>PID</th><th>状态</th><th>等待</th><th>被谁阻塞</th><th>语句</th></tr></thead>
+      <thead><tr><th>应用</th><th>PID</th><th>状态</th><th>等待</th><th>被谁阻塞</th><th>语句</th></tr></thead>
       <tbody>
+      {% for s in payload.reader_sessions %}
+        <tr>
+          <td><span class="tag ok">patrol_reader</span></td>
+          <td class="mono">{{ s.pid }}</td>
+          <td>{{ s.state }}</td>
+          <td>{{ (s.wait_event_type or '') }}/{{ s.wait_event or '' }}</td>
+          <td class="mono">{{ s.blocked_by or '' }}</td>
+          <td class="mono">{{ s.query }}</td>
+        </tr>
+      {% endfor %}
       {% for s in payload.detach_sessions %}
         <tr>
+          <td><span class="tag warn">patrol_detach_worker</span></td>
           <td class="mono">{{ s.pid }}</td>
           <td>{{ s.state }}</td>
           <td>{{ (s.wait_event_type or '') }}/{{ s.wait_event or '' }}</td>
@@ -190,7 +215,12 @@
       {% endfor %}
       </tbody>
     </table>
-    {% else %}<p class="muted">没有应用发起的摘除会话。</p>{% endif %}
+    {% else %}<p class="muted">没有长读或摘除维护会话；页面状态全部来自 <span class="mono">pg_stat_activity</span> 与 <span class="mono">pg_inherits</span> 的实际值。</p>{% endif %}
+    <div class="worker-line">
+      <span>本页 / 本次状态请求由 Gunicorn worker <span class="mono">PID {{ payload.worker_pid }}</span>（{{ payload.worker_host }}）处理</span>
+      <span>配置 worker 数：<span class="mono">{{ payload.configured_workers }}</span></span>
+      <span>服务器时间：<span class="mono">{{ payload.server_time }}</span></span>
+    </div>
   </section>
 
   <section class="card">
