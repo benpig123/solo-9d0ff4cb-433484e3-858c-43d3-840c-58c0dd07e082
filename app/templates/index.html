@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>巡检日志 · 旧月分区维护</title>
+  <style>
+    :root { color-scheme: light; --line:#d7dce3; --ink:#1d2733; --muted:#64748b;
+            --ok:#0f766e; --warn:#b45309; --bad:#b91c1c; --bg:#f5f7fa; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",
+           "Noto Sans CJK SC","Microsoft YaHei",sans-serif; color:var(--ink); background:var(--bg); }
+    header { background:#0f172a; color:#e2e8f0; padding:18px 24px; }
+    header h1 { margin:0; font-size:20px; font-weight:600; }
+    header p { margin:4px 0 0; color:#94a3b8; font-size:13px; }
+    main { max-width:1180px; margin:0 auto; padding:20px 24px 60px; }
+    .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+    @media (max-width:820px){ .grid { grid-template-columns:1fr; } }
+    section.card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-top:16px; }
+    section.card h2 { font-size:15px; margin:0 0 12px; display:flex; align-items:center; gap:8px; }
+    .tag { font-size:11px; padding:2px 8px; border-radius:999px; background:#e2e8f0; color:#334155; font-weight:600; }
+    .tag.ok { background:#d1fae5; color:var(--ok); }
+    .tag.warn { background:#fef3c7; color:var(--warn); }
+    .tag.bad { background:#fee2e2; color:var(--bad); }
+    .kv { display:grid; grid-template-columns:150px 1fr; gap:6px 12px; margin:0; }
+    .kv dt { color:var(--muted); }
+    .kv dd { margin:0; font-variant-numeric:tabular-nums; }
+    form.inline { display:inline; }
+    button { border:1px solid var(--line); background:#fff; border-radius:7px; padding:7px 12px;
+             font:inherit; cursor:pointer; }
+    button:hover { background:#f1f5f9; }
+    button.primary { background:#1d4ed8; border-color:#1d4ed8; color:#fff; }
+    button.primary:hover { background:#1e40af; }
+    button.danger { background:#b91c1c; border-color:#b91c1c; color:#fff; }
+    button.danger:hover { background:#991b1b; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); vertical-align:top; }
+    th { color:var(--muted); font-weight:600; background:#f8fafc; }
+    td.num { text-align:right; font-variant-numeric:tabular-nums; }
+    .flash { border-radius:8px; padding:10px 14px; margin-top:12px; border:1px solid; }
+    .flash.ok { background:#ecfdf5; border-color:#99f6e4; color:#065f46; }
+    .flash.error { background:#fef2f2; border-color:#fecaca; color:#991b1b; }
+    .muted { color:var(--muted); }
+    .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
+    .hint { font-size:12px; color:var(--muted); margin-top:10px; }
+    .reader-live { color:var(--ok); font-weight:600; }
+    .detach-running { color:var(--warn); font-weight:600; }
+    input[type=text] { border:1px solid var(--line); border-radius:7px; padding:7px 9px; font:inherit; width:100%; }
+    .field { display:grid; gap:4px; margin-bottom:10px; }
+    .field label { font-size:12px; color:var(--muted); }
+    .row3 { display:grid; grid-template-columns:1fr 1fr 2fr; gap:10px; }
+    @media (max-width:720px){ .row3 { grid-template-columns:1fr; } }
+    a { color:#1d4ed8; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>巡检日志 · 旧月分区维护</h1>
+  <p>旧月已封账；从在线表摘出分区，数据留在原库供查阅。当前月继续可查可写。</p>
+  {% if payload.reader.active or payload.detach.thread_alive %}<meta http-equiv="refresh" content="4">{% endif %}
+</header>
+<main>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+  {% endwith %}
+
+  <div class="grid">
+    {% for role in ['old', 'current'] %}
+    {% set m = months[role] %}
+    <section class="card">
+      <h2>{{ '旧月（已封账）' if role == 'old' else '当前月' }} · {{ m.month_str }}
+        {% if m.sealed %}<span class="tag ok">已封账</span>{% else %}<span class="tag">可写</span>{% endif %}
+        {% if m.state == 'online' %}<span class="tag">在线分区</span>
+        {% elif m.state == 'pending' %}<span class="tag warn">待摘除</span>
+        {% elif m.state == 'detached' %}<span class="tag ok">已摘除独立表</span>
+        {% else %}<span class="tag bad">缺失</span>{% endif %}
+      </h2>
+      <dl class="kv">
+        <dt>分区名</dt><dd class="mono">{{ m.partition_name }}</dd>
+        <dt>与在线表关系</dt>
+        <dd>{{ '仍挂接（在线表查询会经过它）' if m.attached and not m.pending_detach
+               else ('挂接中，待摘除（在线表查询已跳过它）' if m.pending_detach
+               else '已独立，不再挂接在线表') }}</dd>
+        <dt>实际行数</dt><dd>{{ m.row_count if m.row_count is not none else '—' }} / 期望 {{ m.expected_rows }}</dd>
+        <dt>按月查阅</dt>
+        <dd><a href="{{ url_for('archive', month=m.month_str) }}">查看 {{ m.month_str }} 原记录</a>
+            · <a href="{{ url_for('api_archive', month=m.month_str) }}">JSON</a></dd>
+      </dl>
+      {% if role == 'current' %}
+      <div class="actions">
+        <form class="inline" method="post" action="{{ url_for('log_insert') }}">
+          <button class="primary" type="submit">写一条当前月巡检记录</button>
+        </form>
+      </div>
+      <div class="hint">写入使用 <span class="mono">current_date</span>，即当前月分区；旧月写入被触发器拒绝。</div>
+      {% endif %}
+    </section>
+    {% endfor %}
+  </div>
+
+  <section class="card">
+    <h2>长读事务
+      {% if payload.reader.active %}<span class="tag ok">进行中</span>{% else %}<span class="tag">空闲</span>{% endif %}
+    </h2>
+    <dl class="kv">
+      <dt>状态</dt>
+      <dd>
+        {% if payload.reader.active %}
+          <span class="reader-live">长读事务持有中</span>，后端 PID <span class="mono">{{ payload.reader.pid }}</span>，
+          已持续 {{ payload.reader.held_seconds }} 秒
+        {% else %}没有进行中的长读事务{% endif %}
+      </dd>
+      <dt>作用</dt>
+      <dd>事务开启后执行一次 <span class="mono">SELECT count(*) FROM patrol_log</span> 并保持不提交，
+          持有在线表与各分区的 AccessShareLock，用于验证摘除等待行为。</dd>
+    </dl>
+    <div class="actions">
+      <form class="inline" method="post" action="{{ url_for('reader_start') }}">
+        <button type="submit" {{ 'disabled' if payload.reader.active }}>开启长读事务</button>
+      </form>
+      <form class="inline" method="post" action="{{ url_for('reader_end') }}">
+        <button type="submit" {{ 'disabled' if not payload.reader.active }}>结束长读事务</button>
+      </form>
+    </div>
+    <div class="hint">长读进行中时，当前月的查询与写入仍然可用；旧月可从独立分区直接按月份查阅。</div>
+  </section>
+
+  <section class="card">
+    <h2>旧月分区摘除
+      {% if payload.completed %}<span class="tag ok">已完成</span>
+      {% elif payload.detach.thread_alive %}<span class="tag warn">摘除会话进行中</span>
+      {% elif months.old.pending_detach %}<span class="tag bad">已中断 · 待完成</span>
+      {% elif not months.old.attached %}<span class="tag ok">已独立</span>
+      {% else %}<span class="tag">未开始</span>{% endif %}
+    </h2>
+    <dl class="kv">
+      <dt>完成判定</dt>
+      <dd>以 <span class="mono">pg_inherits</span> 为准：分区存在、已不挂接在线表、且行数与期望一致时，页面才报完成。
+          当前：{{ '已完成' if payload.completed else '未完成' }}。</dd>
+      <dt>最近一次会话</dt>
+      <dd>
+        {% if payload.detach.mode %}
+          {{ payload.detach.mode }}（{{ 'CONCURRENTLY' if payload.detach.mode == 'concurrently' else 'FINALIZE' }}），
+          {% if payload.detach.thread_alive %}运行中
+          {% else %}{{ '成功' if payload.detach.result == 'ok' else ('失败：' + (payload.detach.error or '未知')) }}
+          {% endif %}
+        {% else %}尚未发起{% endif %}
+      </dd>
+    </dl>
+    <div class="actions">
+      <form class="inline" method="post" action="{{ url_for('detach_start') }}">
+        <button class="primary" type="submit"
+          {{ 'disabled' if (not months.old.attached) or months.old.pending_detach or payload.detach.thread_alive }}>
+          发起摘除（CONCURRENTLY）
+        </button>
+      </form>
+      <form class="inline" method="post" action="{{ url_for('detach_disconnect') }}">
+        <button class="danger" type="submit" {{ 'disabled' if not payload.detach_sessions }}>断开摘除会话</button>
+      </form>
+      <form class="inline" method="post" action="{{ url_for('detach_retry') }}">
+        <button type="submit"
+          {{ 'disabled' if (not months.old.attached) or payload.detach.thread_alive }}>
+          重试摘除{{ '（FINALIZE）' if months.old.pending_detach else '（CONCURRENTLY）' }}
+        </button>
+      </form>
+    </div>
+    <div class="hint">
+      重试规则：中断后分区处于待摘除状态，重试以 <span class="mono">FINALIZE</span> 完成；
+      FINALIZE 需要旧月分区的 AccessExclusiveLock，因此页面要求先结束长读事务，
+      避免旧月直查被阻塞。未中断的普通重试仍走 CONCURRENTLY，长读可继续。
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>摘除会话 <span class="tag">{{ payload.detach_sessions|length }}</span></h2>
+    {% if payload.detach_sessions %}
+    <table>
+      <thead><tr><th>PID</th><th>状态</th><th>等待</th><th>被谁阻塞</th><th>语句</th></tr></thead>
+      <tbody>
+      {% for s in payload.detach_sessions %}
+        <tr>
+          <td class="mono">{{ s.pid }}</td>
+          <td>{{ s.state }}</td>
+          <td>{{ (s.wait_event_type or '') }}/{{ s.wait_event or '' }}</td>
+          <td class="mono">{{ s.blocked_by or '' }}</td>
+          <td class="mono">{{ s.query }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}<p class="muted">没有应用发起的摘除会话。</p>{% endif %}
+  </section>
+
+  <section class="card">
+    <h2>当前月记录 · {{ months.current.month_str }} <span class="tag">{{ current_rows|length }} 行</span></h2>
+    <table>
+      <thead><tr><th>ID</th><th>日期</th><th>班组</th><th>班次</th><th>备注</th><th>写入时间</th></tr></thead>
+      <tbody>
+      {% for r in current_rows %}
+        <tr><td class="num">{{ r.id }}</td><td>{{ r.log_month }}</td><td>{{ r.duty }}</td>
+            <td>{{ r.shift }}</td><td>{{ r.note }}</td><td class="mono">{{ r.created_at }}</td></tr>
+      {% else %}
+        <tr><td colspan="6" class="muted">暂无记录</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+</main>
+</body>
+</html>

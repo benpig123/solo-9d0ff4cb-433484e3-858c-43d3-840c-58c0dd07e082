@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ month }} 巡检记录 · 查阅</title>
+  <style>
+    body { margin:0; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",
+           "Noto Sans CJK SC","Microsoft YaHei",sans-serif; color:#1d2733; background:#f5f7fa; }
+    header { background:#0f172a; color:#e2e8f0; padding:18px 24px; }
+    header h1 { margin:0; font-size:19px; }
+    header p { margin:4px 0 0; color:#94a3b8; font-size:13px; }
+    main { max-width:960px; margin:0 auto; padding:20px 24px 60px; }
+    .card { background:#fff; border:1px solid #d7dce3; border-radius:10px; padding:16px 18px; }
+    .meta { display:flex; flex-wrap:wrap; gap:8px; font-size:12px; color:#64748b; margin-bottom:14px; }
+    .tag { font-size:11px; padding:2px 8px; border-radius:999px; background:#e2e8f0; color:#334155; font-weight:600; }
+    .tag.ok { background:#d1fae5; color:#0f766e; }
+    .tag.warn { background:#fef3c7; color:#b45309; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:7px 9px; border-bottom:1px solid #d7dce3; }
+    th { color:#64748b; background:#f8fafc; }
+    td.num { text-align:right; font-variant-numeric:tabular-nums; }
+    .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
+    a { color:#1d4ed8; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>{{ month }} 巡检记录</h1>
+  <p>旧月已封账，数据保留在原库；此页从实际分区表直接读取。</p>
+</header>
+<main>
+  <p><a href="{{ url_for('index') }}">← 返回维护页</a></p>
+  <div class="card">
+    <div class="meta">
+      <span class="tag {{ 'ok' if state == 'detached' else ('warn' if state == 'pending' else '') }}">
+        {% if state == 'online' %}在线分区{% elif state == 'pending' %}待摘除（已不挂接在线表）{% elif state == 'detached' %}已摘除独立表{% else %}未知{% endif %}
+      </span>
+      <span>数据来源：{{ source }}</span>
+      <span>共 {{ rows|length }} 行（期望 {{ expected }}）</span>
+      <span>{{ '已封账' if sealed else '未封账' }}</span>
+      <span>JSON：<a href="{{ url_for('api_archive', month=month) }}">接口</a></span>
+    </div>
+    <table>
+      <thead><tr><th>ID</th><th>日期</th><th>班组</th><th>班次</th><th>备注</th><th>写入时间</th></tr></thead>
+      <tbody>
+      {% for r in rows %}
+        <tr><td class="num">{{ r.id }}</td><td>{{ r.log_month }}</td><td>{{ r.duty }}</td>
+            <td>{{ r.shift }}</td><td>{{ r.note }}</td><td class="mono">{{ r.created_at }}</td></tr>
+      {% else %}
+        <tr><td colspan="6" class="muted">该月暂无记录</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if state == 'pending' %}
+    <p class="mono" style="color:#b45309;margin-top:12px">
+      注意：挂起摘除期间，在线表查询不再返回本月记录；本页直接读取分区，因此查到的仍是原记录。
+    </p>
+    {% endif %}
+  </div>
+</main>
+</body>
+</html>
